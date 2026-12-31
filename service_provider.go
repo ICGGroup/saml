@@ -498,12 +498,11 @@ func (sp *ServiceProvider) ParseResponse(req *http.Request, possibleRequestIDs [
 			return nil, retErr
 		}
 
-		if err = sp.validateSigned(responseEl); err != nil {
+		assertion, err = sp.signedAssertion(responseEl)
+		if err != nil {
 			retErr.PrivateErr = err
 			return nil, retErr
 		}
-
-		assertion = resp.Assertion
 	}
 
 	// decrypt the response
@@ -537,13 +536,22 @@ func (sp *ServiceProvider) ParseResponse(req *http.Request, possibleRequestIDs [
 			return nil, retErr
 		}
 
-		if err := sp.validateSigned(doc.Root()); err != nil {
+		assertionEl := doc.Root()
+		if assertionEl == nil {
+			retErr.PrivateErr = errors.New("the decrypted assertion is empty")
+			return nil, retErr
+		}
+		signedEl, err := sp.validateIfSigned(assertionEl)
+		if err != nil {
 			retErr.PrivateErr = err
 			return nil, retErr
 		}
-
-		assertion = &Assertion{}
-		if err := xml.Unmarshal(plaintextAssertion, assertion); err != nil {
+		if signedEl == nil {
+			retErr.PrivateErr = errors.New("the decrypted Assertion must be signed")
+			return nil, retErr
+		}
+		assertion, err = readAssertion(signedEl)
+		if err != nil {
 			retErr.PrivateErr = err
 			return nil, retErr
 		}
@@ -633,53 +641,118 @@ func findChild(parentEl *etree.Element, childNS string, childTag string) (*etree
 	return nil, nil
 }
 
-// validateSigned returns a nil error iff each of the signatures on the Response and Assertion elements
-// are valid and there is at least one signature.
-func (sp *ServiceProvider) validateSigned(responseEl *etree.Element) error {
-	haveSignature := false
+const (
+	assertionNS = "urn:oasis:names:tc:SAML:2.0:assertion"
+	signatureNS = "http://www.w3.org/2000/09/xmldsig#"
+)
 
-	// Some SAML responses have the signature on the Response object, and some on the Assertion
-	// object, and some on both. We will require that at least one signature be present and that
-	// all signatures be valid
-	sigEl, err := findChild(responseEl, "http://www.w3.org/2000/09/xmldsig#", "Signature")
+// signedAssertion returns the assertion of a response, read from what a signature covers
+// and from nothing else. Some identity providers sign the Response, some the Assertion and
+// some both. At least one signature must be present, all of them must be valid, and the
+// response must hold exactly one assertion.
+//
+// The assertion must not come from another reading of the message: two readings can pick
+// different elements, and then the one that is used is not the one that was checked.
+func (sp *ServiceProvider) signedAssertion(responseEl *etree.Element) (*Assertion, error) {
+	if _, err := onlyAssertion(responseEl); err != nil {
+		return nil, err
+	}
+
+	signedResponseEl, err := sp.validateIfSigned(responseEl)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if sigEl != nil {
-		if err = sp.validateSignature(responseEl); err != nil {
-			return fmt.Errorf("cannot validate signature on Response: %v", err)
-		}
-		haveSignature = true
+	if signedResponseEl != nil {
+		responseEl = signedResponseEl
 	}
 
-	assertionEl, err := findChild(responseEl, "urn:oasis:names:tc:SAML:2.0:assertion", "Assertion")
+	assertionEl, err := onlyAssertion(responseEl)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if assertionEl != nil {
-		sigEl, err := findChild(assertionEl, "http://www.w3.org/2000/09/xmldsig#", "Signature")
-		if err != nil {
-			return err
-		}
-		if sigEl != nil {
-			if err = sp.validateSignature(assertionEl); err != nil {
-				return fmt.Errorf("cannot validate signature on Response: %v", err)
-			}
-			haveSignature = true
-		}
+	signedAssertionEl, err := sp.validateIfSigned(assertionEl)
+	if err != nil {
+		return nil, err
 	}
-
-	if !haveSignature {
-		return errors.New("either the Response or Assertion must be signed")
+	if signedAssertionEl != nil {
+		return readAssertion(signedAssertionEl)
 	}
-	return nil
+	if signedResponseEl == nil {
+		return nil, errors.New("either the Response or Assertion must be signed")
+	}
+	return readAssertion(assertionEl)
 }
 
-// validateSignature returns nill iff the Signature embedded in the element is valid
-func (sp *ServiceProvider) validateSignature(el *etree.Element) error {
+// onlyAssertion returns the assertion directly under a response. It is an error if there is
+// none, or if the response holds another one at any depth.
+func onlyAssertion(responseEl *etree.Element) (*etree.Element, error) {
+	count := 0
+	var walk func(el *etree.Element)
+	walk = func(el *etree.Element) {
+		for _, child := range el.ChildElements() {
+			if child.Tag == "Assertion" || child.Tag == "EncryptedAssertion" {
+				count++
+			}
+			walk(child)
+		}
+	}
+	walk(responseEl)
+	if count != 1 {
+		return nil, fmt.Errorf("expected exactly one assertion, found %d", count)
+	}
+	assertionEl, err := findChild(responseEl, assertionNS, "Assertion")
+	if err != nil {
+		return nil, err
+	}
+	if assertionEl == nil {
+		return nil, errors.New("the response has no Assertion")
+	}
+	return assertionEl, nil
+}
+
+// validateIfSigned returns what the signature of el covers, or nil if el has no signature
+// of its own. It is an error if the signature is not valid.
+func (sp *ServiceProvider) validateIfSigned(el *etree.Element) (*etree.Element, error) {
+	sigEl, err := findChild(el, signatureNS, "Signature")
+	if err != nil || sigEl == nil {
+		return nil, err
+	}
+	signedEl, err := sp.validateSignature(el)
+	if err != nil {
+		return nil, fmt.Errorf("cannot validate signature on %s: %v", el.Tag, err)
+	}
+	return signedEl, nil
+}
+
+// readAssertion reads an element, with the namespaces that apply to it, as an assertion.
+func readAssertion(el *etree.Element) (*Assertion, error) {
+	ctx, err := etreeutils.NSBuildParentContext(el)
+	if err != nil {
+		return nil, err
+	}
+	el, err = etreeutils.NSDetatch(ctx, el)
+	if err != nil {
+		return nil, err
+	}
+	doc := etree.NewDocument()
+	doc.SetRoot(el)
+	b, err := doc.WriteToBytes()
+	if err != nil {
+		return nil, err
+	}
+	assertion := &Assertion{}
+	if err := xml.Unmarshal(b, assertion); err != nil {
+		return nil, err
+	}
+	return assertion, nil
+}
+
+// validateSignature returns the part of the element that its Signature covers, or an error
+// if the Signature is not valid.
+func (sp *ServiceProvider) validateSignature(el *etree.Element) (*etree.Element, error) {
 	certs, err := sp.getIDPSigningCerts()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	certificateStore := dsig.MemoryX509CertificateStore{
@@ -711,17 +784,16 @@ func (sp *ServiceProvider) validateSignature(el *etree.Element) error {
 
 	ctx, err := etreeutils.NSBuildParentContext(el)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctx, err = ctx.SubContext(el)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	el, err = etreeutils.NSDetatch(ctx, el)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	_, err = validationContext.Validate(el)
-	return err
+	return validationContext.Validate(el)
 }

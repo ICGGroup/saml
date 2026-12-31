@@ -18,7 +18,6 @@ import (
 	"os"
 
 	"github.com/beevik/etree"
-	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/icggroup/saml/logger"
 	"github.com/icggroup/saml/testsaml"
 	"github.com/icggroup/saml/xmlenc"
@@ -75,7 +74,6 @@ func (test *IdentityProviderTest) SetUpTest(c *C) {
 		rv, _ := time.Parse("Mon Jan 2 15:04:05 MST 2006", "Mon Dec 1 01:57:09 UTC 2015")
 		return rv
 	}
-	jwt.TimeFunc = TimeNow
 	RandReader = &testRandomReader{}                // TODO(ross): remove this and use the below generator
 	xmlenc.RandReader = rand.New(rand.NewSource(0)) // deterministic random numbers for tests
 
